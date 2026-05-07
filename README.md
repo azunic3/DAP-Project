@@ -47,14 +47,8 @@ SELECT COUNT(*) FROM properties;
 SELECT * FROM properties LIMIT x;
 ```
 To export to csv:
-```bash
-sqlite3 -header -csv realitica.db \
-  "SELECT * FROM properties;" \
-  > properties.csv
-
-  sqlite3 -header -csv realitica.db \
-  "SELECT * ORDER BY listing_id, position;" \
-  > property_images.csv
+```
+run the db_exoport.py file with command py db_exoport.py
 
 ```
 
