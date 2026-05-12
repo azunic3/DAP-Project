@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import argparse
+import html as html_lib
 import json
 import logging
+import random
 import re
 import sqlite3
 import time
@@ -15,21 +17,24 @@ from requests.adapters import HTTPAdapter
 from parsel import Selector
 
 BASE_URL = 'https://www.realitica.com'
-SEARCH_URL = ('https://www.realitica.com/?cur_page={page}&for=Prodaja&'
-              'pState=Bosna+i+Hercegovina&type%5B%5D=&since-day=p-anytime&'
-              'qob=p-default&lng=hr')
-HEADERS = {
-    'User-Agent': (
-        'Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6) AppleWebKit/605.1.15 '
-        '(KHTML, like Gecko) Version/16.6 Safari/605.1.15'
-    ),
+SEARCH_URL = ('https://www.realitica.com/index.php?for=Prodaja&'
+              'pState=Bosna+i+Hercegovina&type%5B%5D=&price-min=&price-max=&'
+              'since-day=p-anytime&qob=p-default&qry=&lng=hr&cur_page={page}')
+
+USER_AGENTS = [
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 14.4; rv:124.0) Gecko/20100101 Firefox/124.0',
+]
+
+BASE_HEADERS = {
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Encoding': 'gzip, deflate, br',
     'Accept-Language': 'hr-HR,hr;q=0.9,en-US;q=0.8,en;q=0.7',
     'Connection': 'keep-alive',
-    'Pragma': 'no-cache',
-    'Cache-Control': 'no-cache',
-    'Referer': BASE_URL,
     'Upgrade-Insecure-Requests': '1',
     'Sec-Fetch-Site': 'same-origin',
     'Sec-Fetch-Mode': 'navigate',
@@ -62,6 +67,10 @@ def init_db(db_path):
             build_year TEXT,
             area TEXT,
             rooms TEXT,
+            bedrooms TEXT,
+            bathrooms TEXT,
+            parking_spots TEXT,
+            is_new_construction INTEGER,
             description TEXT,
             summary_text TEXT,
             details_json TEXT,
@@ -69,6 +78,16 @@ def init_db(db_path):
             scraped_at TEXT
         )'''
     )
+    for col, typedef in [
+        ('bedrooms', 'TEXT'),
+        ('bathrooms', 'TEXT'),
+        ('parking_spots', 'TEXT'),
+        ('is_new_construction', 'INTEGER'),
+    ]:
+        try:
+            conn.execute(f'ALTER TABLE properties ADD COLUMN {col} {typedef}')
+        except sqlite3.OperationalError:
+            pass
     conn.execute(
         '''
         CREATE TABLE IF NOT EXISTS property_images (
@@ -85,24 +104,39 @@ def init_db(db_path):
 
 def get_session():
     session = requests.Session()
-    session.headers.update(HEADERS)
-    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+    session.headers.update(BASE_HEADERS)
+    adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
     session.mount('https://', adapter)
     session.mount('http://', adapter)
+    # Warm up: visit homepage to acquire cookies like a real browser
+    try:
+        session.headers['User-Agent'] = random.choice(USER_AGENTS)
+        session.headers['Referer'] = BASE_URL
+        session.get(BASE_URL, timeout=25)
+        time.sleep(random.uniform(1.5, 3.5))
+    except Exception:
+        pass
     return session
 
 
-def get_html(session, url, retries=5, delay=1.5):
+def get_html(session, url, retries=5, delay=1.5, referer=None):
     for attempt in range(1, retries + 1):
+        # Per-request headers avoid mutating shared session state across threads
+        req_headers = {'User-Agent': random.choice(USER_AGENTS)}
+        if referer:
+            req_headers['Referer'] = referer
         try:
-            response = session.get(url, timeout=25, allow_redirects=True)
+            response = session.get(url, timeout=25, allow_redirects=True, headers=req_headers)
             if response.status_code == 200:
                 return response.text
             logging.warning('HTTP %s for %s', response.status_code, url)
+            if response.status_code in (429, 503):
+                time.sleep(random.uniform(15, 30) * attempt)
+                continue
         except requests.RequestException as exc:
             logging.warning('Request failed (%s): %s', attempt, exc)
         if attempt < retries:
-            time.sleep(delay * attempt)
+            time.sleep(random.uniform(delay, delay * 2.5) * attempt)
     raise RuntimeError(f'Unable to download page after {retries} attempts: {url}')
 
 
@@ -111,6 +145,7 @@ def clean_text(fragment):
         return ''
     text = re.sub(r'<br\s*/?>', '\n', fragment, flags=re.IGNORECASE)
     text = re.sub(r'<[^>]+>', '', text)
+    text = html_lib.unescape(text)
     text = text.replace('\r', ' ')
     text = re.sub(r'\n[ \t\n]+', '\n', text)
     text = re.sub(r'[ \t]{2,}', ' ', text)
@@ -193,10 +228,10 @@ def parse_listing_detail(html, summary_text=''):
         if og_image:
             images.append(og_image)
 
-    rooms = fields.get('Sobe', '')
-    price_text = fields.get('Cijena', '')
-    if not price_text and 'Cena' in fields:
-        price_text = fields.get('Cena', '')
+    # 'Sobe' = total rooms, 'Spavaćih Soba' = bedrooms — site uses both depending on listing type
+    rooms = fields.get('Sobe', '') or fields.get('Spavaćih Soba', '')
+    bedrooms = fields.get('Spavaćih Soba', '') or fields.get('Sobe', '')
+    price_text = fields.get('Cijena', '') or fields.get('Cena', '')
     price_amount, price_currency = parse_price(price_text)
     return {
         'title': title,
@@ -214,6 +249,10 @@ def parse_listing_detail(html, summary_text=''):
         'build_year': fields.get('Godina Gradnje', ''),
         'area': fields.get('Stambena Površina', ''),
         'rooms': rooms,
+        'bedrooms': bedrooms,
+        'bathrooms': fields.get('Kupatila', ''),
+        'parking_spots': fields.get('Parking Mjesta', ''),
+        'is_new_construction': int('Novogradnja' in fields),
     }
 
 
@@ -234,8 +273,8 @@ def parse_price(price_text):
     return amount, currency
 
 
-def fetch_listing_detail(session, item):
-    detail_html = get_html(session, item['listing_url'])
+def fetch_listing_detail(session, item, search_url=None):
+    detail_html = get_html(session, item['listing_url'], referer=search_url or BASE_URL)
     parsed = parse_listing_detail(detail_html, summary_text=item['summary_text'])
     return {
         'listing_id': item['listing_id'],
@@ -254,6 +293,10 @@ def fetch_listing_detail(session, item):
         'build_year': parsed['build_year'],
         'area': parsed['area'],
         'rooms': parsed['rooms'],
+        'bedrooms': parsed['bedrooms'],
+        'bathrooms': parsed['bathrooms'],
+        'parking_spots': parsed['parking_spots'],
+        'is_new_construction': parsed['is_new_construction'],
         'description': parsed['description'],
         'fields': parsed['fields'],
         'images': parsed['images'],
@@ -272,7 +315,8 @@ def save_property(conn, listing):
                 listing_url = ?, title = ?, seller_info = ?, price = ?,
                 price_amount = ?, price_currency = ?, location = ?, region = ?,
                 address = ?, property_type = ?, energy_class = ?, build_year = ?,
-                area = ?, rooms = ?, description = ?, summary_text = ?,
+                area = ?, rooms = ?, bedrooms = ?, bathrooms = ?, parking_spots = ?,
+                is_new_construction = ?, description = ?, summary_text = ?,
                 details_json = ?, thumbnail_url = ?, scraped_at = ?
             WHERE listing_id = ?
             ''',
@@ -291,6 +335,10 @@ def save_property(conn, listing):
                 listing['build_year'],
                 listing['area'],
                 listing['rooms'],
+                listing.get('bedrooms', ''),
+                listing.get('bathrooms', ''),
+                listing.get('parking_spots', ''),
+                listing.get('is_new_construction', 0),
                 listing['description'],
                 listing.get('summary_text', ''),
                 json.dumps(listing['fields'], ensure_ascii=False),
@@ -306,9 +354,10 @@ def save_property(conn, listing):
                 listing_id, listing_url, title, seller_info, price,
                 price_amount, price_currency, location, region, address,
                 property_type, energy_class, build_year, area, rooms,
+                bedrooms, bathrooms, parking_spots, is_new_construction,
                 description, summary_text, details_json, thumbnail_url,
                 scraped_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''',
             (
                 listing['listing_id'],
@@ -326,6 +375,10 @@ def save_property(conn, listing):
                 listing['build_year'],
                 listing['area'],
                 listing['rooms'],
+                listing.get('bedrooms', ''),
+                listing.get('bathrooms', ''),
+                listing.get('parking_spots', ''),
+                listing.get('is_new_construction', 0),
                 listing['description'],
                 listing.get('summary_text', ''),
                 json.dumps(listing['fields'], ensure_ascii=False),
@@ -344,7 +397,7 @@ def save_property(conn, listing):
 
 
 def page_total_count(html):
-    match = re.search(r'Rezultati\s*\d+\s*-\s*\d+\s*od ukupno\s*([\d\.]+)', html)
+    match = re.search(r'od ukupno[^<]*<strong>([\d\.]+)</strong>', html)
     if match:
         return int(match.group(1).replace('.', '').strip())
     return None
@@ -389,10 +442,10 @@ def scrape_pages(conn, session, start_page=0, max_pages=None, delay=1.0, resume=
 
         if tasks:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                future_to_item = {
-                    executor.submit(fetch_listing_detail, session, item): item
-                    for item in tasks
-                }
+                future_to_item = {}
+                for item in tasks:
+                    time.sleep(random.uniform(0.3, 1.2))
+                    future_to_item[executor.submit(fetch_listing_detail, session, item, url)] = item
                 for future in concurrent.futures.as_completed(future_to_item):
                     item = future_to_item[future]
                     try:
@@ -416,7 +469,7 @@ def scrape_pages(conn, session, start_page=0, max_pages=None, delay=1.0, resume=
         if page > 1000:
             logging.warning('Stopping after 1000 pages as a safety limit.')
             break
-        time.sleep(delay)
+        time.sleep(random.uniform(delay, delay * 2.0))
 
 
 def main():

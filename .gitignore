@@ -1,3 +1,8 @@
+# Virtual environment
+venv/
+.venv/
+env/
+
 # Python cache
 __pycache__/
 *.py[cod]
@@ -8,8 +13,7 @@ __pycache__/
 *.sqlite
 *.sqlite3
 
-# Data exports
-*.csv
+
 
 # macOS
 .DS_Store
