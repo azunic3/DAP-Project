@@ -20,3 +20,11 @@ __pycache__/
 
 # Logs
 *.log
+
+# Dataset files — too large / generated locally
+*.csv
+
+# Geocoding / OSM / Llama caches — generated locally
+geocache.json
+overpass_cache.json
+llama_cache.json

@@ -1,2 +1,13 @@
+# scraper
 requests
 parsel
+
+# enrichment
+aiohttp
+tqdm
+pandas
+
+# backend
+fastapi
+uvicorn[standard]
+pydantic
