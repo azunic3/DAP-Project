@@ -1,54 +1,67 @@
-# Realitica Scraper
+# NLP sistem za pametnu preporuku nekretnina
 
-This repository contains a Python scraper for Realitica listings in Bosna i Hercegovina.
+Inteligentni chatbot koji prima upit na prirodnom jeziku (bosanski ili engleski) i vraća 9 rangiranih preporuka nekretnina s objašnjenjima iz baze od ~3.400 oglasa sa Realitica.com.
 
-## Files
+## Struktura projekta
 
-- `scrape_realitica.py` - scrapes search pages and detail pages using `parsel`, then saves listings to a local SQLite database.
-- `requirements.txt` - Python dependencies.
+```
+backend/
+  main.py       — FastAPI endpoint, orchestracija
+  nlp.py        — LLM funkcije (parse, rank, summarize, refine)
+  scoring.py    — hard filter, scoring, market analysis
+  models.py     — Pydantic modeli
 
-## Install
-
-```bash
-python3 -m pip install -r requirements.txt
+enrich_properties.py  — preprocessing: dodaje soft tagove u CSV
+scrape_realitica.py   — web scraper (Beautiful Soup)
+enriched_properties.csv — baza nekretnina s tagovima
 ```
 
-## Run
+## Instalacija
+
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
+
+## Pokretanje
+
+### Sa lokalnim Llama modelom (Ollama)
+
+```bash
+ollama pull llama3.1:8b
+ollama serve
+uvicorn backend.main:app --reload --port 8000
+```
+
+### Sa Groq API (brže, ne treba lokalni GPU)
+
+```bash
+export LLM_BACKEND=groq
+export GROQ_API_KEY=your_key_here
+uvicorn backend.main:app --reload --port 8000
+```
+
+## NLP taskovi
+
+| Branch | Task | Autorica |
+|--------|------|----------|
+| `task-1-hard-uslovi-amina` | Ekstrakcija hard uslova (regex + Llama) | Amina Hromić |
+| `task-2-soft-uslovi-nerma` | Ekstrakcija soft tagova (keyword + Llama) | Nerma Kadrić |
+| `task-3-language-detection` | Dvojezična obrada BHS/EN | Adna Herak |
+| `task-4-scoring-azra` | Hard filter + deterministic scoring | Azra Žunić |
+| `task-5-recommender-adna` | Recommender sistem s objašnjenjima | Adna Herak |
+| `task-6-summarization-nadina` | Sumarizacija opisa nekretnina | Nadina Miralem |
+| `task-7-refinement-nadina` | Refinement (follow-up) upiti | Nadina Miralem |
+
+## Scraper
 
 ```bash
 python3 scrape_realitica.py --db realitica.db
+python3 db_export.py
+python3 enrich_properties.py
 ```
 
-Additional options:
+## Frontend
 
-- `--start-page 0` - start from first search page (default)
-- `--max-pages N` - stop after `N` search pages
-- `--delay 1.0` - wait between page fetches
-- `--workers x` - number of worker threads for detail page scraping, would keep to 1 so not blocked
-- `--resume` - skip listings that already exist in the database
-- `--verbose` - enable debug logging
-
-## Output
-
-The script stores scraped data in `realitica.db` with two tables:
-
-- `properties`
-- `property_images`
-
-It saves listing metadata, description, parsed fields, and image URLs for each scraped property.
-
-To see it 
-
-```bash
-
-sqlite3 realitica.db
-.tables
-SELECT COUNT(*) FROM properties;
-SELECT * FROM properties LIMIT x;
-```
-To export to csv:
-```
-run the db_exoport.py file with command py db_exoport.py
-
-```
-
+Dostupan na: https://github.com/aherak2/dap_ui
