@@ -2,18 +2,51 @@
 Scoring module — Task 4 support.
 
 Task 4: Python eliminates impossible candidates (hard filter) before Llama scores them.
-        Also computes market context (median price, budget fit, alternative cities)
-        which is passed to Llama as context for its chat_response.
-Llama (nlp.py) handles the actual scoring and ranking — see rank_and_explain().
+        Also computes deterministic hard_score and soft_score per property.
+        Also computes market context (median price, budget fit, alternative cities).
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
 import pandas as pd
 
 from .models import ParsedQuery
+
+# ── Title-based inference for missing rooms/area in the dataset ────────────────
+_TITLE_ROOMS_RE = re.compile(
+    r'\b(jednosoban|jednosobni|dvosoban|dvosobni|trosoban|trosobni|'
+    r'četverosoban|četverosobni|petosoban|studio)\b|'
+    r'\b(\d+[\.,]?\d*)\s*[-–]?\s*sob',
+    re.IGNORECASE
+)
+_TITLE_ROOMS_MAP = {
+    'jednosoban': 1, 'jednosobni': 1,
+    'dvosoban': 2,   'dvosobni': 2,
+    'trosoban': 3,   'trosobni': 3,
+    'četverosoban': 4, 'četverosobni': 4,
+    'petosoban': 5,
+    'studio': 1,
+}
+_TITLE_AREA_RE = re.compile(r'\b(\d+)\s*m[²2]', re.IGNORECASE)
+
+def _rooms_from_title(title: str) -> Optional[float]:
+    m = _TITLE_ROOMS_RE.search(title)
+    if not m:
+        return None
+    word = (m.group(1) or "").lower()
+    if word in _TITLE_ROOMS_MAP:
+        return float(_TITLE_ROOMS_MAP[word])
+    try:
+        return float((m.group(2) or "").replace(',', '.'))
+    except ValueError:
+        return None
+
+def _area_from_title(title: str) -> Optional[float]:
+    m = _TITLE_AREA_RE.search(title)
+    return float(m.group(1)) if m else None
 
 PROPERTY_TYPE_MAP: dict[str, list[str]] = {
     "stan":      ["Stan / apartman"],
@@ -22,59 +55,70 @@ PROPERTY_TYPE_MAP: dict[str, list[str]] = {
     "poslovni":  ["Poslovni prostor"],
 }
 
-MAX_CANDIDATES = 35    # max rows sent to Llama; pre-sorted by price proximity if exceeded
+MAX_CANDIDATES = 35
+PRICE_BUFFER   = 0.15
 
 
-# ── Task 4: Hard filter — eliminate impossible candidates before Llama scoring ──
-# Python only removes properties that cannot possibly be relevant.
-# Llama does all ranking, scoring, and final selection (see nlp.py).
-PRICE_BUFFER = 0.15   # ±15% buffer so Llama also sees slightly-over-budget options
-
+# ── Task 4: Hard filter ────────────────────────────────────────────────────────
 def hard_filter(df: pd.DataFrame, q: ParsedQuery) -> pd.DataFrame:
     """
-    Task 4 — pre-filtering pipeline (in order):
-      1. Property type — strict (wrong type is never relevant)
-      2. Price with ±15% buffer — keeps near-misses for Llama's worth_considering group
-      3. Area / rooms — soft exclusion (allow unknowns through, small buffer)
-      4. If still > MAX_CANDIDATES → apply city filter
+    Task 4 — pre-filtering pipeline:
+      1. Property type — strict
+      2. City — strict when specified
+      3. Price with ±15% buffer — keeps near-misses for worth_considering
+      4. Area / rooms — soft exclusion (allow unknowns, small buffer)
       5. If still > MAX_CANDIDATES → take closest to budget
     """
     result = df.copy()
 
-    # Step 1 — property type (strict)
     if q.property_type:
         allowed = PROPERTY_TYPE_MAP.get(q.property_type, [])
         result = result[result["property_type_clean"].isin(allowed)]
 
-    # Step 2 — price with ±15% buffer
-    if q.max_price is not None:
-        ceiling = q.max_price * (1 + PRICE_BUFFER)
-        has_price = result["price_amount_clean"].notna()
-        within_buffer = result["price_amount_clean"] <= ceiling
-        result = result[has_price & within_buffer]
-
-    # Step 3 — area / rooms (soft: allow unknowns, small buffer)
-    if q.min_area_m2 is not None:
-        area_ok = result["area_m2"].isna() | (result["area_m2"] >= q.min_area_m2 * 0.8)
-        result = result[area_ok]
-    if q.min_rooms is not None:
-        rooms_ok = result["rooms_clean"].isna() | (result["rooms_clean"] >= q.min_rooms - 0.5)
-        result = result[rooms_ok]
-
-    # Step 4 — city filter only if still too many candidates
-    if q.city and len(result) > MAX_CANDIDATES:
-        city_lower = q.city.lower()
-        city_mask = (
-            result["city_or_municipality"].str.lower().str.contains(city_lower, na=False) |
-            result["neighborhood"].str.lower().str.contains(city_lower, na=False) |
-            result["full_location"].str.lower().str.contains(city_lower, na=False)
-        )
-        city_result = result[city_mask]
-        # Only apply city filter if it doesn't leave us with too few options
+    cities_to_check = q.cities if q.cities else ([q.city] if q.city else [])
+    if cities_to_check:
+        combined_mask = pd.Series(False, index=result.index)
+        for c in cities_to_check:
+            cl = c.lower()
+            combined_mask |= (
+                result["city_or_municipality"].str.lower().str.contains(cl, na=False) |
+                result["neighborhood"].str.lower().str.contains(cl, na=False) |
+                result["full_location"].str.lower().str.contains(cl, na=False)
+            )
+        city_result = result[combined_mask]
         if len(city_result) >= 9:
             result = city_result
 
-    # Step 5 — still too many: take closest to (but within) budget
+    if q.max_price is not None:
+        ceiling = q.max_price * (1 + PRICE_BUFFER)
+        floor   = q.max_price * 0.10  # drop listings at <10% of budget (likely price/m², not total)
+        has_price = result["price_amount_clean"].notna()
+        within_buffer = result["price_amount_clean"] <= ceiling
+        above_floor   = result["price_amount_clean"] >= floor
+        result = result[has_price & within_buffer & above_floor]
+
+    if q.min_area_m2 is not None:
+        def _area_ok(row):
+            v = row["area_m2"]
+            if pd.notna(v):
+                return v >= q.min_area_m2 * 0.85
+            inferred = _area_from_title(str(row.get("title", "")))
+            if inferred is not None:
+                return inferred >= q.min_area_m2 * 0.85
+            return True  # unknown and not in title — let through
+        result = result[result.apply(_area_ok, axis=1)]
+
+    if q.min_rooms is not None:
+        def _rooms_ok(row):
+            v = row["rooms_clean"]
+            if pd.notna(v):
+                return v >= q.min_rooms
+            inferred = _rooms_from_title(str(row.get("title", "")))
+            if inferred is not None:
+                return inferred >= q.min_rooms
+            return True  # unknown and not in title — let through
+        result = result[result.apply(_rooms_ok, axis=1)]
+
     if len(result) > MAX_CANDIDATES:
         if q.max_price:
             result = result.copy()
@@ -86,9 +130,7 @@ def hard_filter(df: pd.DataFrame, q: ParsedQuery) -> pd.DataFrame:
     return result.reset_index(drop=True)
 
 
-# ── Task 4 & Task 5: Market context — budget fit analysis ──────────────────────
-# Computes city-level price statistics and budget warnings passed to Llama
-# so it can include relevant market advice in its chat_response.
+# ── Task 4: Market context — budget fit analysis ───────────────────────────────
 @dataclass
 class MarketContext:
     city: Optional[str] = None
@@ -151,6 +193,85 @@ def analyze_budget_fit(df: pd.DataFrame, q: ParsedQuery) -> MarketContext:
         ctx.affordable_cities = sorted(suggestions, key=lambda x: x[1])[:3]
 
     return ctx
+
+
+# ── Task 4: Deterministic scoring ─────────────────────────────────────────────
+_TAG_WEIGHTS: dict[str, float] = {
+    "priroda":    1.0,
+    "mirno":      1.0,
+    "porodicno":  1.0,
+    "more":       1.0,
+    "investicija": 0.7,
+    "luksuz":     0.7,
+    "centar":     0.8,
+    "nocni_zivot": 0.6,
+    "parking":    0.6,
+}
+
+
+def compute_hard_score(prop: dict, q: ParsedQuery) -> float:
+    """
+    Deterministic hard score (0–100): price 40 | city 30 | rooms 15 | area 15.
+    All components use gradients — no binary pass/fail except city.
+    """
+    score = 0.0
+
+    if q.max_price and prop.get("price"):
+        ratio = prop["price"] / q.max_price
+        if ratio <= 1.0:
+            score += 40.0
+        else:
+            score += max(0.0, 40.0 * (1.0 - (ratio - 1.0) / 0.15))
+
+    cities_to_check = q.cities if q.cities else ([q.city] if q.city else [])
+    if cities_to_check:
+        prop_city = (prop.get("city") or "").lower()
+        prop_loc  = (prop.get("full_location") or "").lower()
+        if any(c.lower() in prop_city or c.lower() in prop_loc for c in cities_to_check):
+            score += 30.0
+
+    _rooms = prop.get("rooms")
+    if q.min_rooms:
+        if _rooms is None or _rooms != _rooms:
+            score += 5.0  # unknown rooms when user asked for specific — partial credit only
+        elif q.max_rooms and _rooms > q.max_rooms:
+            score += max(0.0, 15.0 - (_rooms - q.max_rooms) * 3.0)
+        elif _rooms >= q.min_rooms:
+            score += 15.0
+        else:
+            deficit_ratio = (q.min_rooms - _rooms) / q.min_rooms
+            score += max(0.0, 15.0 * (1.0 - deficit_ratio))
+
+    _area = prop.get("area")
+    if q.min_area_m2:
+        if _area is None or _area != _area:
+            score += 5.0  # unknown area when user asked for specific — partial credit only
+        elif _area >= q.min_area_m2:
+            score += 15.0
+        else:
+            deficit_ratio = (q.min_area_m2 - _area) / q.min_area_m2
+            score += max(0.0, 15.0 * (1.0 - deficit_ratio))
+
+    return round(score, 1)
+
+
+def compute_soft_score(prop: dict, q: ParsedQuery) -> float:
+    """
+    Deterministic soft score (0–100): weighted tag overlap between
+    user's soft_keywords and property's soft_tags.
+    Returns 50.0 (neutral) when user specified no soft preferences.
+    """
+    if not q.soft_keywords:
+        return 50.0
+
+    wanted = q.soft_keywords
+    have   = set(prop.get("soft_tags", []))
+    total_weight   = sum(_TAG_WEIGHTS.get(t, 1.0) for t in wanted)
+    matched_weight = sum(_TAG_WEIGHTS.get(t, 1.0) for t in wanted if t in have)
+
+    if total_weight == 0:
+        return 50.0
+    return round((matched_weight / total_weight) * 100.0, 1)
 
 
 def build_fallback_chat_response(
