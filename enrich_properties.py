@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+
+#This file is kept for compiling purposes and for easier future work and upgrades, since the model processes both hard and soft conditions
 """
 Soft enrichment script — adds soft_tags to each property.
 
