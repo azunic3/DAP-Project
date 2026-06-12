@@ -62,6 +62,11 @@ python3 db_export.py
 python3 enrich_properties.py
 ```
 
+## Čišćenje i preprocessing podataka
+
+Notebook s detaljnim preprocessing koracima dostupan na:
+https://drive.google.com/drive/folders/1KqZykSFZ5G2q1r1OBJqLOCQd8pHe4SuT
+
 ## Frontend
 
 Dostupan na: https://github.com/aherak2/dap_ui
